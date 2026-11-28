@@ -26,7 +26,6 @@ use style::Zero;
 use style::color::{AbsoluteColor, ColorSpace};
 use style::computed_values::background_blend_mode::SingleComputedValue as BackgroundBlendMode;
 use style::computed_values::border_image_outset::T as BorderImageOutset;
-use style::computed_values::font_style::T as FontStyle;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
@@ -37,7 +36,7 @@ use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
 use style::values::computed::{
-    BorderImageSideWidth, BorderImageWidth, BorderStyle, FontSynthesisStyle, LengthPercentage,
+    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
 };
 use style::values::generics::NonNegative;
@@ -53,7 +52,7 @@ use webrender_api::{
     ClipChainId, ClipMode, ColorF, CommonItemProperties, ComplexClipRegion, GlyphInstance,
     MixBlendMode, NinePatchBorder, NinePatchBorderSource, NormalBorder, PrimitiveFlags,
     PropertyBinding, PropertyBindingKey, RasterSpace, SpatialId, StackingContextFlags,
-    SyntheticItalics, TransformStyle, units,
+    TransformStyle, units,
 };
 use wr::LineOrientation;
 use wr::units::LayoutVector2D;
@@ -1279,10 +1278,29 @@ impl Fragment {
         // contain the inked portion of the glyphs. We assume that the descent and
         // ascent are big enough and then just expand the advance-based boundaries by
         // twice the size of the biggest advance in the advance dimension.
-        let inflation = orientation.line_right_advance_to_physical(largest_advance * 2);
+        //
+        //
+        // If synthetic italic is applied, then the "text bounding box" will sheer
+        // to form a to form a trapezoid, which will need additional space, so use 4
+        // here in that case.
+        let inflation_factor = if fragment.synthetic_oblique { 4 } else { 2 };
+        let inflation = orientation.line_right_advance_to_physical(largest_advance * inflation_factor);
         let glyph_bounds = rect
             .inflate(inflation.x.abs(), inflation.y.abs())
             .to_webrender();
+        let parent_style = fragment.style();
+
+        // Gecko gets the text bounding box based on the ink overflow bounds. Since
+        // we don't need to calculate this yet (as we do not implement `contain:
+        // paint`), we just need to make sure these boundaries are big enough to
+        // contain the inked portion of the glyphs. We assume that the descent and
+        // ascent are big enough and then just expand the advance-based boundaries by
+        // twice the size of the biggest advance in the advance dimention.
+        let glyph_bounds = if fragment.synthetic_oblique {
+            rect.inflate(largest_advance * 4, Au::zero()).to_webrender()
+        } else {
+            rect.inflate(largest_advance * 2, Au::zero()).to_webrender()
+        };
         let common = builder.common_properties(state, glyph_bounds, &parent_style);
 
         // Shadows. According to CSS-BACKGROUNDS, text shadows render in *reverse* order (front to

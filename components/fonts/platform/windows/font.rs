@@ -188,7 +188,7 @@ impl PlatformFontMethods for PlatformFont {
         Self::new(font_face, Some(Au::from_f32_px(self.em_size * 16.)))
     }
 
-    fn copy_with_synthetic_italic(mut self) -> Result<Self, &'static str> {
+    fn copy_with_synthetic_oblique(mut self) -> Result<Self, &'static str> {
         let font_face = self
             .face
             .0
@@ -317,6 +317,10 @@ impl PlatformFontMethods for PlatformFont {
             Point2D::new(left_side_bearing, y_offset),
             Size2D::new(width, height),
         )
+    }
+
+    fn synthetic_oblique(&self) -> bool {
+        self.synthetic_oblique
     }
 
     fn create_skrifa_font(&self) -> Option<Arc<SkrifaFont>> {

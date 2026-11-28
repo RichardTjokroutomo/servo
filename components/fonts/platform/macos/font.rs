@@ -58,7 +58,7 @@ impl FontTableMethods for FontTable {
 pub struct PlatformFont {
     pub(crate) ctfont: CFRetained<CTFont>,
     pub(crate) synthetic_bold: bool,
-    pub(crate) synthetic_italic: bool,
+    pub(crate) synthetic_oblique: bool,
 }
 
 // From https://developer.apple.com/documentation/coretext:
@@ -77,7 +77,7 @@ impl PlatformFont {
         Self {
             ctfont,
             synthetic_bold: false,
-            synthetic_italic: false,
+            synthetic_oblique: false,
         }
     }
 
@@ -205,8 +205,8 @@ impl PlatformFontMethods for PlatformFont {
         Ok(self)
     }
 
-    fn copy_with_synthetic_italic(mut self) -> Result<Self, &'static str> {
-        self.synthetic_italic = true;
+    fn copy_with_synthetic_oblique(mut self) -> Result<Self, &'static str> {
+        self.synthetic_oblique = true;
         Ok(self)
     }
 
@@ -374,6 +374,10 @@ impl PlatformFontMethods for PlatformFont {
             Point2D::new(rect.origin.x as f32, rect.origin.y as f32),
             Size2D::new(rect.size.width as f32, rect.size.height as f32),
         )
+    }
+
+    fn synthetic_oblique(&self) -> bool {
+        self.synthetic_oblique
     }
 
     fn create_skrifa_font(&self) -> Option<Arc<SkrifaFont>> {
