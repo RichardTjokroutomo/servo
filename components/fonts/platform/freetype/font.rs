@@ -19,7 +19,7 @@ use read_fonts::TableProvider;
 use read_fonts::types::Tag;
 use skrifa::font::{Blob, Variation};
 use style::Zero;
-use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions, FontVariation};
+use webrender_api::{FontInstanceFlags, FontInstancePlatformOptions};
 
 use super::library_handle::FreeTypeLibraryHandle;
 use crate::FontData;

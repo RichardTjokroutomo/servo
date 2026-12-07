@@ -369,19 +369,18 @@ impl Font {
         let mut original_skrifa_font = None;
         let mut variations = Vec::new();
         if variation_axes.contains(VariationAxes::IS_VARIABLE) {
-            let used_variations = compute_variations(&descriptor, &template, variation_axes);
-            handle = handle.copy_with_variations(&used_variations)?;
-            original_skrifa_font = Some(skrifa_font.clone());
-            skrifa_font = Arc::new(
-                skrifa_font
-                    .instance_builder()
-                    .variations(used_variations.iter().map(|variation| Variation {
-                        tag: Tag::from_u32(variation.tag),
-                        value: variation.value,
-                    }))
-                    .build()
-                    .into(),
-            );
+            variations = compute_variations(&descriptor, &template, variation_axes, &skrifa_font);
+            if !variations.is_empty() {
+                handle = handle.copy_with_variations(&variations)?;
+                original_skrifa_font = Some(skrifa_font.clone());
+                skrifa_font = Arc::new(
+                    skrifa_font
+                        .instance_builder()
+                        .variations(variations.clone())
+                        .build()
+                        .into(),
+                );
+            }
         }
 
         // See <https://learn.microsoft.com/en-us/typography/opentype/spec/fvar>:
@@ -823,6 +822,10 @@ impl Font {
     pub(crate) fn variations(&self) -> &[Variation] {
         &self.variations
     }
+
+    pub fn synthetic_oblique(&self) -> bool {
+        self.handle.synthetic_oblique()
+    }
 }
 
 /// This is a port of `SynthesizeVerticalMetricFromHorizontalMetric` from Gecko.
@@ -843,10 +846,6 @@ fn synthesize_vertical_metric_from_horizontal(
         (value + horizontal_descent) / horizontal_ascent_descent * (vertical_half_extent * 2.0) -
             vertical_half_extent,
     )
-
-    pub fn synthetic_oblique(&self) -> bool {
-        self.handle.synthetic_oblique()
-    }
 }
 
 bitflags! {
