@@ -311,10 +311,6 @@ impl PlatformFontMethods for PlatformFont {
         )
     }
 
-    fn synthetic_oblique(&self) -> bool {
-        self.synthetic_oblique
-    }
-
     fn create_skrifa_font(&self) -> Option<Arc<SkrifaFont>> {
         let font = ThreadSafeDirectWriteFontFace::new(self.face.0.clone());
         let table_function = TableFunction::new(Arc::new(move |tag: Tag| -> Option<Blob> {
