@@ -8,14 +8,10 @@ use std::sync::Arc;
 use app_units::Au;
 use euclid::default::{Point2D, Rect, Size2D};
 use fonts_traits::{FontDataAndIndex, FontIdentifier, LocalFontIdentifier, SkrifaFont};
-use freetype_sys::{
-    FT_F26Dot6, FT_Get_Char_Index, FT_GlyphSlot, FT_LOAD_DEFAULT, FT_LOAD_NO_HINTING,
-    FT_Load_Glyph, FT_Size_Metrics, FT_SizeRec, FT_UInt, FT_ULong,
-};
 use log::debug;
 use memmap2::Mmap;
 use parking_lot::ReentrantMutex;
-use read_fonts::TableProvider;
+use read_fonts::types::GlyphId as SkrifaGlyphId;
 use read_fonts::types::Tag;
 use skrifa::font::{Blob, Variation};
 use style::Zero;
@@ -28,11 +24,6 @@ use crate::glyph::GlyphId;
 use crate::platform::freetype::freetype_face::{
     FALLBACK_HINTING_STYLE, FontBackingStore, FreeTypeFace,
 };
-
-/// Convert FreeType-style 26.6 fixed point to an [`f64`].
-fn fixed_26_dot_6_to_float(fixed: FT_F26Dot6) -> f64 {
-    fixed as f64 / 64.0
-}
 
 #[derive(Debug)]
 pub struct FontTable {
@@ -50,15 +41,18 @@ impl FontTableMethods for FontTable {
     }
 }
 
-#[derive(Debug)]
 pub struct PlatformFont {
+    /// FreeType face. No longer read for glyph or metric queries; kept (and
+    /// still sized and given variations) until the FreeType face is fully
+    /// removed.
     face: ReentrantMutex<FreeTypeFace>,
     requested_face_size: Au,
-    actual_face_size: Au,
     synthetic_bold: bool,
-    /// A member that allows using `skrifa` to read values from this font.
-    /// Eventually, this should be eliminated in favor of reading the shared
-    /// `SkrifaFont` from the `Font` itself.
+    /// Skrifa font instance at the current variation location, used for all
+    /// glyph and metric queries. Rebuilt (sharing all tables) by
+    /// `copy_with_variations`.
+    skrifa_font: Arc<SkrifaFont>,
+    /// Raw data and index, used for `table_for_tag` (raw table bytes).
     data_and_index: FontDataAndIndex,
 }
 
@@ -72,20 +66,33 @@ impl PlatformFontMethods for PlatformFont {
         let data = FontBackingStore::Web(font_data.clone());
         let face = FreeTypeFace::new_from_memory(&library, data, 0)?;
 
-        let (requested_face_size, actual_face_size) = match requested_size {
-            Some(requested_size) => (requested_size, face.set_size(requested_size)?),
-            None => (Au::zero(), Au::zero()),
+        let data_and_index = FontDataAndIndex {
+            data: font_data.clone(),
+            index: 0,
+        };
+        let skrifa_font = SkrifaFont::new(
+            Blob::Shared(Arc::new(font_data.clone())),
+            data_and_index.index,
+        )
+        .ok_or("Could not create Skrifa font")?;
+
+        let requested_face_size = match requested_size {
+            Some(requested_size) => {
+                // The returned (actual) size is only used for bitmap fonts and
+                // is discarded here; metrics are uniformly scaled to the
+                // requested size instead.
+                face.set_size(requested_size)?;
+                requested_size
+            },
+            None => Au::zero(),
         };
 
         Ok(PlatformFont {
             face: ReentrantMutex::new(face),
             requested_face_size,
-            actual_face_size,
             synthetic_bold: false,
-            data_and_index: FontDataAndIndex {
-                data: font_data.clone(),
-                index: 0,
-            },
+            skrifa_font,
+            data_and_index,
         })
     }
 
@@ -109,35 +116,58 @@ impl PlatformFontMethods for PlatformFont {
             face_index,
         )?;
 
-        let (requested_face_size, actual_face_size) = match requested_size {
-            Some(requested_size) => (requested_size, face.set_size(requested_size)?),
-            None => (Au::zero(), Au::zero()),
+        let data_and_index = FontDataAndIndex {
+            data: FontData::MemoryMapped(memory_mapped_font_data),
+            index: font_identifier.index(),
+        };
+        let skrifa_font = SkrifaFont::new(
+            Blob::Shared(Arc::new(data_and_index.data.clone())),
+            data_and_index.index,
+        )
+        .ok_or("Could not create Skrifa font")?;
+
+        let requested_face_size = match requested_size {
+            Some(requested_size) => {
+                // The returned (actual) size is only used for bitmap fonts and
+                // is discarded here; metrics are uniformly scaled to the
+                // requested size instead.
+                face.set_size(requested_size)?;
+                requested_size
+            },
+            None => Au::zero(),
         };
 
         Ok(PlatformFont {
             face: ReentrantMutex::new(face),
             requested_face_size,
-            actual_face_size,
             synthetic_bold: false,
-            data_and_index: FontDataAndIndex {
-                data: FontData::MemoryMapped(memory_mapped_font_data),
-                index: font_identifier.index(),
-            },
+            skrifa_font,
+            data_and_index,
         })
     }
 
     fn create_skrifa_font(&self) -> Option<Arc<SkrifaFont>> {
-        SkrifaFont::new(
-            Blob::Shared(Arc::new(self.data_and_index.data.clone())),
-            self.data_and_index.index,
-        )
+        // Sharing this instance means the `SkrifaFontCache` in `Font::new` and
+        // this handle agree on a single source of truth.
+        Some(self.skrifa_font.clone())
     }
 
-    fn copy_with_variations(self, variations: &[Variation]) -> Result<Self, &'static str> {
+    fn copy_with_variations(mut self, variations: &[Variation]) -> Result<Self, &'static str> {
+        // Still applied to the FreeType face while it exists (its state is no
+        // longer read by the methods below).
         let library = FreeTypeLibraryHandle::get().lock();
         self.face
             .lock()
             .set_variations_for_font(variations, &library)?;
+        // Rebuild the skrifa instance at the new location. This shares all
+        // tables with the default instance (cheap).
+        self.skrifa_font = Arc::new(
+            self.skrifa_font
+                .instance_builder()
+                .variations(variations.iter().copied())
+                .build()
+                .into(),
+        );
         Ok(self)
     }
 
@@ -147,144 +177,76 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn glyph_index(&self, codepoint: char) -> Option<GlyphId> {
-        let face = self.face.lock();
-
-        unsafe {
-            let idx = FT_Get_Char_Index(face.as_ptr(), codepoint as FT_ULong);
-            if idx != 0 as FT_UInt {
-                Some(idx as GlyphId)
-            } else {
-                debug!(
-                    "Invalid codepoint: U+{:04X} ('{}')",
-                    codepoint as u32, codepoint
-                );
-                None
-            }
+        let glyph = self.skrifa_font.charmap().map_unicode(codepoint);
+        if glyph.is_none() {
+            debug!(
+                "Invalid codepoint: U+{:04X} ('{}')",
+                codepoint as u32, codepoint
+            );
         }
+        glyph.map(|glyph| glyph.to_u32())
     }
 
     fn glyph_h_advance(&self, glyph: GlyphId) -> Option<FractionalPixel> {
-        let face = self.face.lock();
-
-        let load_flags = face.glyph_load_flags();
-        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph as FT_UInt, load_flags) };
-        if 0 != result {
-            debug!("Unable to load glyph {}. reason: {:?}", glyph, result);
-            return None;
-        }
-
-        let void_glyph = face.as_ref().glyph;
-        let slot: FT_GlyphSlot = void_glyph;
-        if void_glyph.is_null() {
-            return None;
-        }
-
-        if self.synthetic_bold {
-            mozilla_glyphslot_embolden_less(slot);
-        }
-
-        let advance = unsafe { (*slot).metrics.horiAdvance };
-        Some(fixed_26_dot_6_to_float(advance) * self.unscalable_font_metrics_scale())
+        let ppem = self.requested_face_size.to_f64_px() as f32;
+        Some(
+            self.skrifa_font
+                .glyph_metrics()
+                .scaled_f32(ppem)
+                .h_advance(SkrifaGlyphId::new(glyph)) as f64,
+        )
     }
 
     fn metrics(&self) -> FontMetrics {
-        let face = self.face.lock();
-        let font_ref = self.data_and_index.font_ref();
+        let ppem = self.requested_face_size.to_f64_px() as f32;
+        let scaled = self.skrifa_font.metrics().scaled_f32(ppem);
+        let style = self.skrifa_font.style_metrics().scaled_f32(ppem);
 
-        // face.size is a *c_void in the bindings, presumably to avoid recursive structural types
-        let freetype_size: &FT_SizeRec = unsafe { &*face.as_ref().size };
-        let freetype_metrics: &FT_Size_Metrics = &(freetype_size).metrics;
+        // `hhea` matches FreeType's `ascender`/`descender`/`height`; `h_line()`
+        // is only a fallback for fonts without a usable `hhea` line.
+        let line = scaled
+            .hhea_line()
+            .or_else(|| scaled.h_line())
+            .unwrap_or_default();
+        let ascent = line.ascender as f64;
+        let descent = -line.descender as f64;
+        let leading = line.line_gap as f64;
+        let line_height = ascent + descent + leading;
 
-        let mut max_advance;
-        let mut max_ascent;
-        let mut max_descent;
-        let mut line_height;
-        let mut y_scale = 0.0;
-        let mut em_height;
-        if face.scalable() {
-            // Prefer FT_Size_Metrics::y_scale to y_ppem as y_ppem does not have subpixel accuracy.
-            //
-            // FT_Size_Metrics::y_scale is in 16.16 fixed point format.  Its (fractional) value is a
-            // factor that converts vertical metrics from design units to units of 1/64 pixels, so
-            // that the result may be interpreted as pixels in 26.6 fixed point format.
-            //
-            // This converts the value to a float without losing precision.
-            y_scale = freetype_metrics.y_scale as f64 / 65536.0 / 64.0;
+        let em_height = ppem as f64;
+        let max_advance = scaled.max_h_advance().unwrap_or_default() as f64;
 
-            max_advance = (face.as_ref().max_advance_width as f64) * y_scale;
-            max_ascent = (face.as_ref().ascender as f64) * y_scale;
-            max_descent = -(face.as_ref().descender as f64) * y_scale;
-            line_height = (face.as_ref().height as f64) * y_scale;
-            em_height = (face.as_ref().units_per_EM as f64) * y_scale;
-        } else {
-            max_advance = fixed_26_dot_6_to_float(freetype_metrics.max_advance);
-            max_ascent = fixed_26_dot_6_to_float(freetype_metrics.ascender);
-            max_descent = -fixed_26_dot_6_to_float(freetype_metrics.descender);
-            line_height = fixed_26_dot_6_to_float(freetype_metrics.height);
+        let underline = style.underline().unwrap_or_default();
+        let underline_size = underline.thickness as f64;
+        let underline_offset = underline.position as f64 + 0.5;
 
-            em_height = freetype_metrics.y_ppem as f64;
-            // FT_Face doc says units_per_EM and a bunch of following fields are "only relevant to
-            // scalable outlines". If it's an sfnt, we can get units_per_EM from the 'head' table
-            // instead; otherwise, we don't have a unitsPerEm value so we can't compute y_scale and
-            // x_scale.
-            if let Ok(head) = font_ref.clone().and_then(|font_ref| font_ref.head()) {
-                // Bug 1267909 - Even if the font is not explicitly scalable, if the face has color
-                // bitmaps, it should be treated as scalable and scaled to the desired size. Metrics
-                // based on y_ppem need to be rescaled for the adjusted size.
-                if face.color() {
-                    em_height = self.requested_face_size.to_f64_px();
-                    let adjust_scale = em_height / (freetype_metrics.y_ppem as f64);
-                    max_advance *= adjust_scale;
-                    max_descent *= adjust_scale;
-                    max_ascent *= adjust_scale;
-                    line_height *= adjust_scale;
-                }
-                y_scale = em_height / head.units_per_em() as f64;
-            }
-        }
-
-        // 'leading' is supposed to be the vertical distance between two baselines,
-        // reflected by the height attribute in freetype. On OS X (w/ CTFont),
-        // leading represents the distance between the bottom of a line descent to
-        // the top of the next line's ascent or: (line_height - ascent - descent),
-        // see http://stackoverflow.com/a/5635981 for CTFont implementation.
-        // Convert using a formula similar to what CTFont returns for consistency.
-        let leading = line_height - (max_ascent + max_descent);
-
-        let underline_size = face.as_ref().underline_thickness as f64 * y_scale;
-        let underline_offset = face.as_ref().underline_position as f64 * y_scale + 0.5;
-
-        // The default values for strikeout size and offset. Use OpenType spec's suggested position
-        // for Roman font as the default for offset.
+        // The default values for strikeout size and offset. Use OpenType spec's suggested
+        // position for Roman font as the default for offset.
         let mut strikeout_size = underline_size;
         let mut strikeout_offset = em_height * 409.0 / 2048.0 + 0.5 * strikeout_size;
+        if let Some(strikeout) = style
+            .strike_through()
+            .filter(|strikeout| strikeout.position != 0.0 && strikeout.thickness != 0.0)
+        {
+            strikeout_size = strikeout.thickness as f64;
+            strikeout_offset = strikeout.position as f64;
+        }
 
         // CSS 2.1, section 4.3.2 Lengths: "In the cases where it is
         // impossible or impractical to determine the x-height, a value of
         // 0.5em should be used."
-        let mut x_height = 0.5 * em_height;
-        let mut average_advance = 0.0;
+        let x_height = scaled
+            .x_height()
+            .filter(|x_height| *x_height != 0.0)
+            .map(|x_height| x_height as f64)
+            .unwrap_or(0.5 * em_height);
 
-        if let Ok(os2) = font_ref.and_then(|font_ref| font_ref.os2()) {
-            let y_strikeout_size = os2.y_strikeout_size();
-            let y_strikeout_position = os2.y_strikeout_position();
-            if !y_strikeout_size.is_zero() && !y_strikeout_position.is_zero() {
-                strikeout_size = y_strikeout_size as f64 * y_scale;
-                strikeout_offset = y_strikeout_position as f64 * y_scale;
-            }
-
-            let sx_height = os2.sx_height().unwrap_or(0);
-            if !sx_height.is_zero() {
-                x_height = sx_height as f64 * y_scale;
-            }
-
-            let x_average_char_width = os2.x_avg_char_width();
-            if !x_average_char_width.is_zero() {
-                average_advance = x_average_char_width as f64 * y_scale;
-            }
-        }
-
-        if average_advance.is_zero() {
+        let mut average_advance = scaled
+            .average_char_width()
+            .filter(|average_advance| *average_advance != 0.0)
+            .map(|average_advance| average_advance as f64)
+            .unwrap_or(0.0);
+        if average_advance == 0.0 {
             average_advance = self
                 .glyph_index('0')
                 .and_then(|idx| self.glyph_h_advance(idx))
@@ -312,8 +274,8 @@ impl PlatformFontMethods for PlatformFont {
             leading: Au::from_f64_px(leading),
             x_height: Au::from_f64_px(x_height),
             em_size: Au::from_f64_px(em_height),
-            ascent: Au::from_f64_px(max_ascent),
-            descent: Au::from_f64_px(max_descent),
+            ascent: Au::from_f64_px(ascent),
+            descent: Au::from_f64_px(descent),
             max_advance: Au::from_f64_px(max_advance),
             average_advance: Au::from_f64_px(average_advance),
             line_height: Au::from_f64_px(line_height),
@@ -333,24 +295,21 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn typographic_bounds(&self, glyph_id: GlyphId) -> Rect<f32> {
-        let face = self.face.lock();
-
-        let load_flags = FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING;
-        let result = unsafe { FT_Load_Glyph(face.as_ptr(), glyph_id as FT_UInt, load_flags) };
-        if 0 != result {
-            debug!("Unable to load glyph {}. reason: {:?}", glyph_id, result);
+        let ppem = self.requested_face_size.to_f64_px() as f32;
+        let Some(extents) = self
+            .skrifa_font
+            .glyph_metrics()
+            .scaled_f32(ppem)
+            .extents(SkrifaGlyphId::new(glyph_id))
+        else {
+            debug!("Unable to load glyph {}.", glyph_id);
             return Rect::default();
-        }
-
-        let metrics = unsafe { &(*face.as_ref().glyph).metrics };
+        };
 
         Rect::new(
-            Point2D::new(
-                metrics.horiBearingX as f32,
-                (metrics.horiBearingY - metrics.height) as f32,
-            ),
-            Size2D::new(metrics.width as f32, metrics.height as f32),
-        ) * (1. / 64.)
+            Point2D::new(extents.x_bearing, extents.y_bearing - extents.height),
+            Size2D::new(extents.width, extents.height),
+        )
     }
 
     fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
@@ -376,57 +335,4 @@ impl PlatformFontMethods for PlatformFont {
             ..Default::default()
         }
     }
-}
-
-impl PlatformFont {
-    /// Find the scale to use for metrics of unscalable fonts. Unscalable fonts, those using bitmap
-    /// glyphs, are scaled after glyph rasterization. In order for metrics to match the final scaled
-    /// font, we need to scale them based on the final size and the actual font size.
-    fn unscalable_font_metrics_scale(&self) -> f64 {
-        self.requested_face_size.to_f64_px() / self.actual_face_size.to_f64_px()
-    }
-}
-
-// This is copied from the webrender glyph rasterizer
-// https://github.com/servo/webrender/blob/c4bd5b47d8f5cd684334b445e67a1f945d106848/wr_glyph_rasterizer/src/platform/unix/font.rs#L115
-//
-// Custom version of FT_GlyphSlot_Embolden to be less aggressive with outline
-// fonts than the default implementation in FreeType.
-fn mozilla_glyphslot_embolden_less(slot: FT_GlyphSlot) {
-    use freetype_sys::{
-        FT_GLYPH_FORMAT_OUTLINE, FT_GlyphSlot_Embolden, FT_Long, FT_MulFix, FT_Outline_Embolden,
-    };
-
-    if slot.is_null() {
-        return;
-    }
-
-    let slot_ = unsafe { &mut *slot };
-    let format = slot_.format;
-    if format != FT_GLYPH_FORMAT_OUTLINE {
-        // For non-outline glyphs, just fall back to FreeType's function.
-        unsafe { FT_GlyphSlot_Embolden(slot) };
-        return;
-    }
-
-    let face_ = unsafe { &*slot_.face };
-
-    // FT_GlyphSlot_Embolden uses a divisor of 24 here; we'll be only half as
-    // bold.
-    let size_ = unsafe { &*face_.size };
-    let strength = unsafe { FT_MulFix(face_.units_per_EM as FT_Long, size_.metrics.y_scale) / 48 };
-    unsafe { FT_Outline_Embolden(&raw mut slot_.outline, strength) };
-
-    // Adjust metrics to suit the fattened glyph.
-    if slot_.advance.x != 0 {
-        slot_.advance.x += strength;
-    }
-    if slot_.advance.y != 0 {
-        slot_.advance.y += strength;
-    }
-    slot_.metrics.width += strength;
-    slot_.metrics.height += strength;
-    slot_.metrics.horiAdvance += strength;
-    slot_.metrics.vertAdvance += strength;
-    slot_.metrics.horiBearingY += strength;
 }
