@@ -188,13 +188,13 @@ impl PlatformFontMethods for PlatformFont {
     }
 
     fn glyph_h_advance(&self, glyph: GlyphId) -> Option<FractionalPixel> {
-        let ppem = self.requested_face_size.to_f64_px() as f32;
-        Some(
-            self.skrifa_font
-                .glyph_metrics()
-                .scaled_f32(ppem)
-                .h_advance(SkrifaGlyphId::new(glyph)) as f64,
-        )
+        let ppem = self.requested_face_size.to_f64_px();
+        let uppem = self.skrifa_font.metrics().units_per_em as f64;
+
+        let advance = self.skrifa_font.glyph_metrics().h_advance_exact(SkrifaGlyphId::new(glyph)).to_f64();
+        
+
+        Some(advance * ppem / uppem)
     }
 
     fn metrics(&self) -> FontMetrics {
@@ -202,12 +202,10 @@ impl PlatformFontMethods for PlatformFont {
         let scaled = self.skrifa_font.metrics().scaled_f32(ppem);
         let style = self.skrifa_font.style_metrics().scaled_f32(ppem);
 
-        // `hhea` matches FreeType's `ascender`/`descender`/`height`; `h_line()`
-        // is only a fallback for fonts without a usable `hhea` line.
-        let line = scaled
-            .hhea_line()
-            .or_else(|| scaled.h_line())
-            .unwrap_or_default();
+        // `h_line()` matches FreeType's `ascender`/`descender`/`height`
+        // selection strategy: OS/2 typo metrics when `USE_TYPO_METRICS` is
+        // set, otherwise `hhea`, with fallbacks for zero values.
+        let line = scaled.h_line().unwrap_or_default();
         let ascent = line.ascender as f64;
         let descent = -line.descender as f64;
         let leading = line.line_gap as f64;
@@ -265,6 +263,16 @@ impl PlatformFontMethods for PlatformFont {
             .glyph_index(' ')
             .and_then(|idx| self.glyph_h_advance(idx))
             .unwrap_or(average_advance);
+
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "DIAG metrics: ppem={} x_height_raw={:?} x_height={:?} au={:?} zero_advance={:?}",
+            ppem,
+            scaled.x_height(),
+            x_height,
+            Au::from_f64_px(x_height),
+            zero_advance,
+        );
 
         FontMetrics {
             underline_size: Au::from_f64_px(underline_size),
